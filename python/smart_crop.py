@@ -636,30 +636,29 @@ def smart_crop_video(
                 ffmpeg_process.stdin.close()
 
             ffmpeg_process.wait()
-        # Make sure frames were actually processed
-        if frame_number == 0:
-            raise RuntimeError("No video frames were processed.")
 
-        # Verify that the output file exists and is not empty
-        if not output_path.is_file() or output_path.stat().st_size == 0:
-            raise RuntimeError("Output video was not created correctly.")
+    # --------------------------------------------------
+    # 15. Validate the output
+    # --------------------------------------------------
 
-        # --------------------------------------------------
-        # 15. Return processing results
-        # --------------------------------------------------
+    if frame_number == 0:
+        raise RuntimeError("No video frames were processed.")
 
-        print("\nAdaptive smart cropping completed!")
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        raise RuntimeError("Output video was not created correctly.")
 
-        return {
-            "status": "success",
-            "input_path": str(input_path),
-            "output_path": str(output_path),
-            "original_fps": round(original_fps, 2),
-            "output_fps": round(original_fps, 2),
-            "frames_processed": frame_number,
-            "unique_tracking_ids": len(track_stats),
-            "last_selected_track_id": selected_track_id,
-            "resolution": f"{output_width}x{output_height}",
-            "overlays_added": False,
-            "message": "Adaptive vertical video created successfully!"
-        }
+    print("\nAdaptive smart cropping completed!")
+
+    return {
+        "status": "success",
+        "input_path": str(input_path),
+        "output_path": str(output_path),
+        "original_fps": round(original_fps, 2),
+        "output_fps": round(original_fps, 2),
+        "frames_processed": frame_number,
+        "unique_tracking_ids": len(track_stats),
+        "last_selected_track_id": selected_track_id,
+        "resolution": f"{output_width}x{output_height}",
+        "overlays_added": False,
+        "message": "Adaptive vertical video created successfully!"
+    }

@@ -2,8 +2,8 @@
 from pathlib import Path
 from moment_analyzer import analyze_moments
 from clip_extractor import extract_clip
-from vertical_converter import convert_to_vertical
-
+from smart_crop import smart_crop_video
+from video_analyzer import inspect_video
 # Location of our original video
 video_path = "input/movies/test_movie.mp4"
 
@@ -15,8 +15,13 @@ output_folder = Path("output/clips")
 
 
 try:
+    # Inspect the original video to get its duration
+    video_info = inspect_video(video_path)
+    video_duration = video_info["duration"]
+
+    print(f"Original video duration: {video_duration:.2f} seconds")
     # Ask Llama 3 to identify interesting moments
-    moments = analyze_moments(transcript_path)
+    moments = analyze_moments(transcript_path, video_duration)
 
     print("\n--- AI SELECTED MOVIE MOMENTS ---")
 
@@ -53,8 +58,8 @@ try:
         # Create the vertical video filename
         vertical_path = Path("output/final") / f"moment_{index}_vertical.mp4"
 
-        # Convert the extracted clip into vertical format
-        vertical_result = convert_to_vertical(
+        # Detect and track people, then create an adaptive vertical video
+        vertical_result = smart_crop_video(
             str(output_path),
             str(vertical_path)
         )

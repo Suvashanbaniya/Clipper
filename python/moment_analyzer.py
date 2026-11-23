@@ -4,7 +4,7 @@ from pathlib import Path
 from ollama_client import ask_ollama
 
 
-def analyze_moments(transcript_path):
+def analyze_moments(transcript_path, video_duration, min_duration=30):
 
     # Read the saved transcript
     with open(transcript_path, "r", encoding="utf-8") as file:
@@ -93,9 +93,35 @@ MOVIE DIALOGUE:
             continue
 
         # Python retrieves the real timestamps
+        # Get the original timestamps selected by Llama 3
+        start_time = float(segments[start_index]["start"])
+        end_time = float(segments[end_index]["end"])
+
+        # Calculate the selected moment's duration
+        current_duration = end_time - start_time
+
+        # Extend moments shorter than the minimum duration
+        if current_duration < min_duration:
+            # Calculate how much additional time is needed
+            extra_time = min_duration - current_duration
+
+            # Distribute the extra time before and after the moment
+            start_time -= extra_time / 2
+            end_time += extra_time / 2
+
+            # Keep timestamps inside the original video
+            start_time = max(0, start_time)
+            end_time = min(video_duration, end_time)
+
+        # Check the final duration
+        if end_time - start_time < min_duration:
+            print("Skipping moment: insufficient footage for a 30-second clip.")
+            continue
+
+        # Save the adjusted moment
         selected_moments.append({
-            "start": segments[start_index]["start"],
-            "end": segments[end_index]["end"],
+            "start": start_time,
+            "end": end_time,
             "category": moment["category"],
             "reason": moment["reason"],
             "hook": moment["hook"]
