@@ -1,9 +1,35 @@
 
 from pathlib import Path
+import requests
 from moment_analyzer import analyze_moments
 from clip_extractor import extract_clip
 from smart_crop import smart_crop_video
 from video_analyzer import inspect_video
+
+
+
+# Send a completed video to the n8n Webhook
+def send_clip_to_n8n(video_path, title):
+    webhook_url = "http://localhost:5678/webhook/clip-ready"
+
+    with open(video_path, "rb") as video_file:
+        response = requests.post(
+            webhook_url,
+            files={
+                "data": (
+                    Path(video_path).name,
+                    video_file,
+                    "video/mp4"
+                )
+            },
+            data={
+                "title": title
+            },
+            timeout=600
+        )
+
+    response.raise_for_status()
+    return response.text
 # Location of our original video
 video_path = "input/movies/test_movie.mp4"
 
@@ -66,6 +92,15 @@ try:
 
         print(vertical_result["message"])
         print("Vertical video saved to:", vertical_result["output_path"])
+
+        # Send the finished vertical clip to n8n
+        if vertical_result.get("status") == "success":
+            upload_result = send_clip_to_n8n(
+                vertical_result["output_path"],
+                moment["hook"]
+            )
+            print("n8n response:", upload_result)
+
     print("\nAll clips have been processed!")
 
 except Exception as exc:
