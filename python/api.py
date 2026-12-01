@@ -1,4 +1,3 @@
-
 import json
 from pathlib import Path
 
@@ -8,20 +7,21 @@ from video_analyzer import inspect_video
 from audio_extractor import extract_audio
 from transcriber import transcribe_audio
 from moment_analyzer import analyze_moments
-from clip_extractor import extract_clip
 
 
+# Create our Flask application
 app = Flask(__name__)
 
 # Project folders
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MOVIES_FOLDER = PROJECT_ROOT / "input" / "movies"
 TEMP_FOLDER = PROJECT_ROOT / "temp"
-CLIPS_FOLDER = PROJECT_ROOT / "output" / "clips"
 
 
+# Check whether the API is running
 @app.route("/health", methods=["GET"])
 def health_check():
+
     return jsonify({
         "status": "success",
         "message": "AI Movie Clipper API is running!",
@@ -29,8 +29,10 @@ def health_check():
     })
 
 
+# Receive video metadata from n8n
 @app.route("/analyze", methods=["POST"])
 def analyze_video():
+
     data = request.get_json(silent=True) or {}
 
     if not data:
@@ -54,8 +56,10 @@ def analyze_video():
     })
 
 
+# Inspect a video stored in input/movies
 @app.route("/inspect", methods=["POST"])
 def inspect_movie():
+
     data = request.get_json(silent=True) or {}
     filename = data.get("filename")
 
@@ -96,17 +100,21 @@ def inspect_movie():
         }), 400
 
 
+# Process an authorized video file
 @app.route("/process", methods=["POST"])
 def process_video():
+
     data = request.get_json(silent=True) or {}
     filename = data.get("filename")
 
+    # Validate the filename
     if not filename:
         return jsonify({
             "status": "error",
             "message": "Filename is required"
         }), 400
 
+    # Prevent folder paths
     if Path(filename).name != filename:
         return jsonify({
             "status": "error",
@@ -122,12 +130,11 @@ def process_video():
         }), 404
 
     try:
-        # 1. Inspect the original video
+        # 1. Inspect the video
         video_info = inspect_video(str(video_path))
         video_duration = float(video_info["duration"])
 
         TEMP_FOLDER.mkdir(parents=True, exist_ok=True)
-        CLIPS_FOLDER.mkdir(parents=True, exist_ok=True)
 
         # 2. Extract audio
         audio_path = TEMP_FOLDER / f"{video_path.stem}.wav"
@@ -137,62 +144,32 @@ def process_video():
             str(audio_path)
         )
 
-        # 3. Transcribe audio with Whisper
+        # 3. Transcribe audio using Whisper
         segments = transcribe_audio(str(audio_path))
 
-        # 4. Save transcript
-        transcript_path = (
-            TEMP_FOLDER / f"{video_path.stem}_transcription.json"
-        )
+        # 4. Save the transcript
+        transcript_path = TEMP_FOLDER / f"{video_path.stem}_transcription.json"
 
         transcript_path.write_text(
             json.dumps(segments, indent=4, ensure_ascii=False),
             encoding="utf-8"
         )
 
-        # 5. Identify interesting moments with Llama 3
+        # 5. Ask Llama 3 to identify interesting moments
         moments = analyze_moments(
             str(transcript_path),
             video_duration
         )
 
-        # 6. Extract a video clip for each selected moment
-        extracted_clips = []
-
-        for index, moment in enumerate(moments, start=1):
-
-            clip_path = CLIPS_FOLDER / (
-                f"{video_path.stem}_clip_{index}.mp4"
-            )
-
-            clip_result = extract_clip(
-                str(video_path),
-                moment["start"],
-                moment["end"],
-                str(clip_path)
-            )
-
-            extracted_clips.append({
-                "clip_number": index,
-                "category": moment["category"],
-                "hook": moment["hook"],
-                "start": moment["start"],
-                "end": moment["end"],
-                "duration": clip_result["duration"],
-                "output_path": str(clip_path)
-            })
-
-        # 7. Return the results
+        # 6. Return the analysis results
         return jsonify({
             "status": "success",
-            "message": "Video analysis and clip extraction completed!",
+            "message": "Video analysis completed successfully!",
             "filename": filename,
             "video_info": video_info,
             "segments_count": len(segments),
             "moments_count": len(moments),
             "moments": moments,
-            "clips_count": len(extracted_clips),
-            "clips": extracted_clips,
             "transcript_path": str(transcript_path)
         })
 
@@ -213,7 +190,9 @@ def process_video():
         }), 500
 
 
+# Start the server
 if __name__ == "__main__":
+
     app.run(
         host="0.0.0.0",
         port=5001,
