@@ -7,26 +7,37 @@ from audio_extractor import extract_audio
 from transcriber import transcribe_audio
 from moment_analyzer import analyze_moments
 from clip_extractor import extract_clip
-from smart_crop import smart_crop_video
 from video_analyzer import inspect_video
 
 
-# Project folders
+# --------------------------------------------------
+# PROJECT PATHS
+# --------------------------------------------------
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
 INPUT_FOLDER = PROJECT_ROOT / "input" / "movies"
 TEMP_FOLDER = PROJECT_ROOT / "temp"
 CLIP_FOLDER = PROJECT_ROOT / "output" / "clips"
-FINAL_FOLDER = PROJECT_ROOT / "output" / "final"
 
-# Current test video (we will make this dynamic next)
+
+# --------------------------------------------------
+# VIDEO INPUT
+# --------------------------------------------------
+
 video_path = INPUT_FOLDER / "test_movie.mp4"
 
-# Send a completed video to the n8n Webhook
+
+# --------------------------------------------------
+# N8N WEBHOOK CONNECTION
+# --------------------------------------------------
+
 def send_clip_to_n8n(video_path, title):
 
     webhook_url = "http://localhost:5678/webhook/clip-ready"
 
     with open(video_path, "rb") as video_file:
+
         response = requests.post(
             webhook_url,
             files={
@@ -41,22 +52,42 @@ def send_clip_to_n8n(video_path, title):
         )
 
     response.raise_for_status()
+
     return response.text
 
 
+# --------------------------------------------------
+# MAIN VIDEO PROCESSING PIPELINE
+# --------------------------------------------------
+
 try:
-    # Create required folders
+
+    # Create required folders.
     TEMP_FOLDER.mkdir(parents=True, exist_ok=True)
     CLIP_FOLDER.mkdir(parents=True, exist_ok=True)
-    FINAL_FOLDER.mkdir(parents=True, exist_ok=True)
 
-    # Inspect the original video
+    # Check whether the input video exists.
+    if not video_path.exists():
+        raise FileNotFoundError(
+            f"Video file not found: {video_path}"
+        )
+
+    # --------------------------------------------------
+    # 1. INSPECT VIDEO
+    # --------------------------------------------------
+
     video_info = inspect_video(str(video_path))
+
     video_duration = video_info["duration"]
 
-    print(f"Original video duration: {video_duration:.2f} seconds")
+    print("\n--- VIDEO INFORMATION ---")
+    print("Duration:", video_duration, "seconds")
+    print("Resolution:", video_info["width"], "x", video_info["height"])
 
-    # Extract audio from the video
+    # --------------------------------------------------
+    # 2. EXTRACT AUDIO
+    # --------------------------------------------------
+
     audio_path = TEMP_FOLDER / "extracted_audio.wav"
 
     audio_result = extract_audio(
@@ -64,20 +95,30 @@ try:
         str(audio_path)
     )
 
-    print(audio_result["message"])
+    print("\n", audio_result["message"])
 
-    # Transcribe audio using Whisper
+    # --------------------------------------------------
+    # 3. TRANSCRIBE AUDIO USING WHISPER
+    # --------------------------------------------------
+
     segments = transcribe_audio(str(audio_path))
 
-    # Save timestamped transcript as JSON
     transcript_path = TEMP_FOLDER / "transcription.json"
 
     with open(transcript_path, "w", encoding="utf-8") as file:
-        json.dump(segments, file, indent=4, ensure_ascii=False)
+        json.dump(
+            segments,
+            file,
+            indent=4,
+            ensure_ascii=False
+        )
 
-    print(f"Transcript saved to: {transcript_path}")
+    print("Transcript saved:", transcript_path)
 
-    # Ask Llama 3 to identify interesting moments
+    # --------------------------------------------------
+    # 4. IDENTIFY INTERESTING MOMENTS USING LLAMA 3
+    # --------------------------------------------------
+
     moments = analyze_moments(
         str(transcript_path),
         video_duration
@@ -88,10 +129,14 @@ try:
     if not moments:
         print("No interesting moments found.")
 
-    # Process every selected moment
+    # --------------------------------------------------
+    # 5. EXTRACT AND UPLOAD HORIZONTAL CLIPS
+    # --------------------------------------------------
+
     for index, moment in enumerate(moments, start=1):
 
         print(f"\nProcessing Moment {index}")
+
         print("Category:", moment["category"])
         print("Hook:", moment["hook"])
 
@@ -100,7 +145,7 @@ try:
             f"{moment['end']:.2f}s"
         )
 
-        # Extract the selected video moment
+        # Extract the original horizontal clip.
         output_path = CLIP_FOLDER / f"moment_{index}.mp4"
 
         result = extract_clip(
@@ -112,27 +157,27 @@ try:
 
         print(result["message"])
 
-        # Create vertical video using person tracking
-        vertical_path = FINAL_FOLDER / f"moment_{index}_vertical.mp4"
+        # Upload only if extraction succeeded.
+        if result.get("status") == "success" and output_path.exists():
 
-        vertical_result = smart_crop_video(
-            str(output_path),
-            str(vertical_path)
-        )
-
-        print(vertical_result["message"])
-
-        # Send completed clip to n8n
-        if vertical_result.get("status") == "success":
+            print("Uploading horizontal clip to n8n...")
 
             upload_result = send_clip_to_n8n(
-                vertical_result["output_path"],
+                str(output_path),
                 moment["hook"]
             )
 
             print("n8n response:", upload_result)
 
+        else:
+            print("Clip extraction failed. Skipping upload.")
+
     print("\nAll clips have been processed!")
 
+# --------------------------------------------------
+# ERROR HANDLING
+# --------------------------------------------------
+
 except Exception as exc:
-    print("Error:", exc)
+
+    print("\nPipeline Error:", exc)

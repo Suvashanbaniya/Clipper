@@ -22,3 +22,6 @@ input/movies/*.avi
 
 # YOLO model weights
 *.pt
+
+
+.env
