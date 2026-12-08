@@ -1,0 +1,265 @@
+{
+  "name": "AI Movie Clipper - End-to-End Shorts Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "movie-clipper-start",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node-webhook-trigger",
+      "name": "Webhook Trigger",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || $input.first().json;\nconst filename = (body.filename || '').trim();\nconst youtube_url = (body.youtube_url || '').trim();\nif (!filename && !youtube_url) {\n  throw new Error('Provide either filename or youtube_url.');\n}\nreturn [{\n  json: {\n    filename: filename || null,\n    youtube_url: youtube_url || null,\n    authorized_download: Boolean(body.authorized_download),\n    force: Boolean(body.force),\n    publish_platform: body.publish_platform || 'youtube_shorts',\n    authorized_publish: Boolean(body.authorized_publish),\n    dry_run: body.dry_run !== false,\n    poll_attempt: 0,\n    max_poll_attempts: Number(body.max_poll_attempts || 60)\n  }\n}];"
+      },
+      "id": "node-validate-input",
+      "name": "Validate Input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [440, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.CLIPPER_API_URL || 'http://host.docker.internal:5001') + '/inspect' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET || '' }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filename: $json.filename, youtube_url: $json.youtube_url }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "node-inspect-video",
+      "name": "Inspect Source Video",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [660, 300],
+      "retryOnFail": true,
+      "maxTries": 2
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.CLIPPER_API_URL || 'http://host.docker.internal:5001') + '/process' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET || '' }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filename: $('Validate Input').item.json.filename, youtube_url: $('Validate Input').item.json.youtube_url, authorized_download: $('Validate Input').item.json.authorized_download, force: $('Validate Input').item.json.force, async: true }) }}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "node-start-process",
+      "name": "Start Async Processing",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 300]
+    },
+    {
+      "parameters": {
+        "amount": 10,
+        "unit": "seconds"
+      },
+      "id": "node-wait-poll",
+      "name": "Wait 10s",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [1100, 300]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.CLIPPER_API_URL || 'http://host.docker.internal:5001') + '/jobs/' + $('Start Async Processing').item.json.job_id }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "node-check-job",
+      "name": "Poll Job Status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, 300],
+      "retryOnFail": true,
+      "maxTries": 3
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $input.first().json.job;\nconst prev = $('Validate Input').first().json;\nconst attempt = ($node['Track Poll Attempts'] ? $node['Track Poll Attempts'].json.poll_attempt : prev.poll_attempt) + 1;\nconst timedOut = attempt >= prev.max_poll_attempts && (job.status === 'queued' || job.status === 'running');\nreturn [{\n  json: {\n    job,\n    poll_attempt: attempt,\n    is_finished: job.status === 'completed' || job.status === 'failed' || timedOut,\n    timed_out: timedOut\n  }\n}];"
+      },
+      "id": "node-track-poll",
+      "name": "Track Poll Attempts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.is_finished }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "id": "node-if-finished",
+      "name": "Job Finished?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1760, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.job.status }}",
+              "operation": "equals",
+              "value2": "completed"
+            }
+          ]
+        }
+      },
+      "id": "node-if-success",
+      "name": "Completed Successfully?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1980, 220]
+    },
+    {
+      "parameters": {
+        "jsCode": "const job = $json.job;\nconst cfg = $('Validate Input').first().json;\nconst clips = (job.result && job.result.clips) ? job.result.clips : [];\nreturn clips.map(clip => ({\n  json: {\n    job_id: job.job_id,\n    clip_path: clip.final_video_path,\n    metadata_path: clip.metadata_path,\n    metadata: clip.metadata,\n    platform: cfg.publish_platform,\n    authorized: cfg.authorized_publish,\n    dry_run: cfg.dry_run\n  }\n}));"
+      },
+      "id": "node-prepare-clips",
+      "name": "Prepare Clips for Publish",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2200, 120]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.CLIPPER_API_URL || 'http://host.docker.internal:5001') + '/publish' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.N8N_WEBHOOK_SECRET || '' }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "id": "node-publish-clip",
+      "name": "Publish or Dry-Run Clip",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2440, 120],
+      "retryOnFail": true,
+      "maxTries": 2
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'success', job_id: $('Track Poll Attempts').first().json.job.job_id, clips_processed: $items().length, publish_results: $items().map(i => i.json) }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "node-respond-success",
+      "name": "Respond Success",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2680, 120]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'error', job_id: $json.job.job_id, job_status: $json.job.status, timed_out: $json.timed_out, error: $json.job.error_message || 'Processing did not complete.' }) }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "node-respond-error",
+      "name": "Respond Error",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [2200, 340]
+    }
+  ],
+  "connections": {
+    "Webhook Trigger": {
+      "main": [[{ "node": "Validate Input", "type": "main", "index": 0 }]]
+    },
+    "Validate Input": {
+      "main": [[{ "node": "Inspect Source Video", "type": "main", "index": 0 }]]
+    },
+    "Inspect Source Video": {
+      "main": [[{ "node": "Start Async Processing", "type": "main", "index": 0 }]]
+    },
+    "Start Async Processing": {
+      "main": [[{ "node": "Wait 10s", "type": "main", "index": 0 }]]
+    },
+    "Wait 10s": {
+      "main": [[{ "node": "Poll Job Status", "type": "main", "index": 0 }]]
+    },
+    "Poll Job Status": {
+      "main": [[{ "node": "Track Poll Attempts", "type": "main", "index": 0 }]]
+    },
+    "Track Poll Attempts": {
+      "main": [[{ "node": "Job Finished?", "type": "main", "index": 0 }]]
+    },
+    "Job Finished?": {
+      "main": [
+        [{ "node": "Completed Successfully?", "type": "main", "index": 0 }],
+        [{ "node": "Wait 10s", "type": "main", "index": 0 }]
+      ]
+    },
+    "Completed Successfully?": {
+      "main": [
+        [{ "node": "Prepare Clips for Publish", "type": "main", "index": 0 }],
+        [{ "node": "Respond Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Prepare Clips for Publish": {
+      "main": [[{ "node": "Publish or Dry-Run Clip", "type": "main", "index": 0 }]]
+    },
+    "Publish or Dry-Run Clip": {
+      "main": [[{ "node": "Respond Success", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

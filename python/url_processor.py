@@ -1,62 +1,55 @@
+"""YouTube URL validation and video ID extraction."""
 
-from urllib.parse import urlparse, parse_qs
 import re
+from urllib.parse import parse_qs, urlparse
 
 
-def extract_video_id(video_url):
-    """
-    Validate a YouTube URL and extract its 11-character video ID.
-    """
+ALLOWED_YOUTUBE_DOMAINS = {
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+}
 
+
+def extract_video_id(video_url: str) -> str:
+    """Validate a YouTube URL and extract its 11-character video ID."""
     if not isinstance(video_url, str) or not video_url.strip():
         raise ValueError("Please provide a YouTube URL.")
 
-    video_url = video_url.strip()
+    cleaned_url = video_url.strip()
+    if "://" not in cleaned_url:
+        cleaned_url = "https://" + cleaned_url
 
-    # Add HTTPS if the user omitted the protocol.
-    if "://" not in video_url:
-        video_url = "https://" + video_url
-
-    parsed_url = urlparse(video_url)
-
-    # Only accept genuine YouTube domains.
-    allowed_domains = {
-        "youtube.com",
-        "www.youtube.com",
-        "m.youtube.com",
-        "music.youtube.com",
-        "youtu.be"
-    }
-
+    parsed_url = urlparse(cleaned_url)
     if parsed_url.scheme not in ("http", "https"):
         raise ValueError("Only HTTP and HTTPS URLs are supported.")
 
-    if parsed_url.hostname not in allowed_domains:
+    hostname = (parsed_url.hostname or "").lower()
+    if hostname not in ALLOWED_YOUTUBE_DOMAINS:
         raise ValueError("This is not a supported YouTube URL.")
 
-    video_id = None
+    video_id: str | None = None
+    path = parsed_url.path.rstrip("/")
 
-    # Handle short URLs: youtu.be/VIDEO_ID
-    if parsed_url.hostname == "youtu.be":
-        video_id = parsed_url.path.strip("/").split("/")[0]
-
-    # Handle standard watch URLs.
-    elif parsed_url.path == "/watch":
+    if hostname == "youtu.be":
+        video_id = path.lstrip("/").split("/")[0] if path else None
+    elif path == "/watch":
         query_parameters = parse_qs(parsed_url.query)
         video_id = query_parameters.get("v", [None])[0]
-
-    # Handle Live, Shorts, and embedded URLs.
     else:
-        match = re.match(
-            r"^/(?:live|shorts|embed)/([^/]+)",
-            parsed_url.path
-        )
-
+        match = re.match(r"^/(?:live|shorts|embed)/([^/]+)", path)
         if match:
             video_id = match.group(1)
 
-    # YouTube video IDs contain exactly 11 valid characters.
     if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
         raise ValueError("Could not find a valid YouTube video ID.")
 
     return video_id
+
+
+def normalize_youtube_url(video_url: str) -> str:
+    """Return a canonical YouTube watch URL for a validated YouTube link."""
+    video_id = extract_video_id(video_url)
+    return f"https://www.youtube.com/watch?v={video_id}"

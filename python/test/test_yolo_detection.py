@@ -159,27 +159,25 @@ for box in result.boxes:
     })
 
 
-# Find the largest detected person
-largest_area = max(
-    person["area"] for person in people
-)
-
-# Calculate a score for each person
-for person in people:
-
-    area_score = person["area"] / largest_area
-
-    confidence_score = person["confidence"]
-
-    person["score"] = (
-        0.7 * area_score +
-        0.3 * confidence_score
+if people:
+    # Find the largest detected person
+    largest_area = max(
+        person["area"] for person in people
     )
 
+    # Calculate a score for each person
+    for person in people:
 
-# Select the person with the highest score
-if people:
+        area_score = person["area"] / largest_area
 
+        confidence_score = person["confidence"]
+
+        person["score"] = (
+            0.7 * area_score +
+            0.3 * confidence_score
+        )
+
+    # Select the person with the highest score
     main_person = max(
         people,
         key=lambda person: person["score"]
@@ -190,6 +188,8 @@ if people:
     print("Confidence:", round(main_person["confidence"], 2))
     print("Score:", round(main_person["score"], 3))
     print("Bounding Box:", main_person["box"])
+else:
+    print("\nNo people detected in the selected frame.")
 # --------------------------------
 # Save detection result
 # --------------------------------

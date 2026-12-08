@@ -1,4 +1,5 @@
 
+import os
 import cv2
 import torch
 from pathlib import Path
@@ -123,12 +124,11 @@ while video.isOpened():
                 2
             )
 
-    # Display the tracking result
-    cv2.imshow("YOLO Person Tracking", frame)
-
-    # Press Q to stop
-    if cv2.waitKey(1) & 0xFF == ord("q"):
-        break
+    # Display the tracking result only when interactive GUI is requested
+    if os.environ.get("HEADLESS_TEST", "1") != "1":
+        cv2.imshow("YOLO Person Tracking", frame)
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
 
 
 # --------------------------------
@@ -136,7 +136,8 @@ while video.isOpened():
 # --------------------------------
 
 video.release()
-cv2.destroyAllWindows()
+if os.environ.get("HEADLESS_TEST", "1") != "1":
+    cv2.destroyAllWindows()
 
 
 

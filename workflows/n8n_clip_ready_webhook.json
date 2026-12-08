@@ -1,0 +1,37 @@
+{
+  "name": "AI Movie Clipper - Clip Ready Webhook Receiver",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "clip-ready",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "node-clip-ready-webhook",
+      "name": "Clip Ready Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [260, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst body = item.json.body || item.json;\nconst rawMeta = body.metadata;\nlet parsedMeta = {};\nif (typeof rawMeta === 'string' && rawMeta.trim()) {\n  parsedMeta = JSON.parse(rawMeta);\n} else if (rawMeta && typeof rawMeta === 'object') {\n  parsedMeta = rawMeta;\n}\nreturn [{\n  json: {\n    received: true,\n    title: body.title || parsedMeta.title || 'Untitled Clip',\n    has_binary: Boolean(item.binary && item.binary.data),\n    metadata: parsedMeta\n  },\n  binary: item.binary || {}\n}];"
+      },
+      "id": "node-parse-clip",
+      "name": "Parse Uploaded Clip & Metadata",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [500, 300]
+    }
+  ],
+  "connections": {
+    "Clip Ready Webhook": {
+      "main": [[{ "node": "Parse Uploaded Clip & Metadata", "type": "main", "index": 0 }]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

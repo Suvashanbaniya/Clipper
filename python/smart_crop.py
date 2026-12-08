@@ -1,283 +1,229 @@
+"""Adaptive 9:16 smart cropping combining YOLO11 person tracking and OpenCV face detection."""
+
+from pathlib import Path
+import subprocess
+import tempfile
+from typing import Any
 
 import cv2
 import torch
-import subprocess
-from pathlib import Path
 from ultralytics import YOLO
 
+from config.settings import get_settings
+from face_detector import detect_faces, detect_faces_in_region
+from utils.gpu import release_gpu_memory
 
-# --------------------------------------------------
-# 1. Main function
-# --------------------------------------------------
+_YOLO_CACHE: dict[str, YOLO] = {}
+
+
+def _get_yolo_model(model_path: Path) -> YOLO:
+    key = str(model_path.resolve())
+    if key not in _YOLO_CACHE:
+        print("\nLoading YOLO model...")
+        _YOLO_CACHE[key] = YOLO(key)
+    return _YOLO_CACHE[key]
+
+
+def unload_yolo_model() -> None:
+    """Release cached YOLO models and reclaim CUDA VRAM."""
+    if _YOLO_CACHE:
+        _YOLO_CACHE.clear()
+        release_gpu_memory()
+
+
+def _resolve_model_path(model_path: str | Path) -> Path:
+    candidate = Path(model_path)
+    if not candidate.is_absolute():
+        project_root = Path(__file__).resolve().parent.parent
+        candidate = project_root / candidate
+    if not candidate.is_file():
+        raise FileNotFoundError(f"YOLO model not found: {candidate}")
+    return candidate
+
+
+def _pick_primary_face(faces: list[tuple[int, int, int, int]]) -> tuple[int, int, int, int] | None:
+    if not faces:
+        return None
+    return max(faces, key=lambda f: f[2] * f[3])
+
 
 def smart_crop_video(
-    input_path,
-    output_path,
-    model_path="yolo11n.pt",
-    confidence=0.25,
-    padding=1.10,
-    smoothing_factor=0.15,
-    switch_threshold=1.25,
-    output_width=1080,
-    output_height=1920,
-    progress_interval=100
-):
+    input_path: str | Path,
+    output_path: str | Path,
+    model_path: str | Path = "yolo11n.pt",
+    confidence: float | None = None,
+    padding: float | None = None,
+    smoothing_factor: float | None = None,
+    switch_threshold: float | None = None,
+    output_width: int | None = None,
+    output_height: int | None = None,
+    progress_interval: int = 100,
+    unload_after: bool = False,
+    preset: str = "fast",
+    face_check_interval: int = 4,
+) -> dict[str, Any]:
     """
-    Detect people, select a prominent character, and
-    create a vertical video with adaptive camera framing.
+    Detect people and faces, track the dominant speaker/subject, and render a smooth 9:16 video.
 
-    Detection boxes are NOT drawn on the final video.
+    Detection overlays are never drawn on the final video.
     """
+    settings = get_settings()
+    src = Path(input_path)
+    dst = Path(output_path)
 
-    input_path = Path(input_path)
-    output_path = Path(output_path)
+    conf = float(confidence if confidence is not None else settings.yolo_confidence)
+    pad = float(padding if padding is not None else settings.crop_padding)
+    smooth = float(smoothing_factor if smoothing_factor is not None else settings.smoothing_factor)
+    switch_ratio = float(switch_threshold if switch_threshold is not None else settings.switch_threshold)
+    out_w = int(output_width if output_width is not None else settings.output_width)
+    out_h = int(output_height if output_height is not None else settings.output_height)
 
-    # Check whether the input video exists
-    if not input_path.is_file():
-        raise FileNotFoundError(
-            f"Input video not found: {input_path}"
-        )
+    if not src.is_file():
+        raise FileNotFoundError(f"Input video not found: {src}")
 
-    # Make sure the output directory exists
-    output_path.parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    dst.parent.mkdir(parents=True, exist_ok=True)
 
-    # Output must have a 9:16 aspect ratio
-    if abs(output_width / output_height - 9 / 16) > 0.001:
-        raise ValueError(
-            "Output dimensions must have a 9:16 aspect ratio."
-        )
+    if abs(out_w / out_h - 9 / 16) > 0.001:
+        raise ValueError("Output dimensions must have a 9:16 aspect ratio.")
 
-    # --------------------------------------------------
-    # 2. Select GPU or CPU
-    # --------------------------------------------------
-
-    device = 0 if torch.cuda.is_available() else "cpu"
-
+    device: int | str = 0 if torch.cuda.is_available() else "cpu"
     print(
         "Using device:",
-        torch.cuda.get_device_name(0) if device == 0 else "CPU"
+        torch.cuda.get_device_name(0) if device == 0 else "CPU",
     )
 
-    # --------------------------------------------------
-    # 3. Load YOLO model
-    # --------------------------------------------------
+    resolved_model = _resolve_model_path(model_path)
+    model = _get_yolo_model(resolved_model)
 
-    print("\nLoading YOLO model...")
-
-    # Resolve relative model paths from the project root
-    if not Path(model_path).is_absolute():
-        project_root = Path(__file__).resolve().parent.parent
-        model_path = project_root / model_path
-
-    if not Path(model_path).is_file():
-        raise FileNotFoundError(
-            f"YOLO model not found: {model_path}"
-        )
-
-    model = YOLO(str(model_path))
-
-    # --------------------------------------------------
-    # 4. Open input video
-    # --------------------------------------------------
-
-    video = cv2.VideoCapture(str(input_path))
-
+    video = cv2.VideoCapture(str(src))
     if not video.isOpened():
-        raise RuntimeError(
-            "Could not open the input video."
-        )
+        raise RuntimeError(f"Could not open the input video: {src}")
 
-   
+    ffmpeg_process: subprocess.Popen | None = None
+    stderr_file = tempfile.NamedTemporaryFile(
+        mode="w+b",
+        suffix=".ffmpeg.log",
+        delete=False,
+    )
+    stderr_log_path = Path(stderr_file.name)
+
+    frame_number = 0
+    track_stats: dict[int, dict[str, int]] = {}
+    selected_track_id: int | None = None
+    faces_detected_frames = 0
+    fallback_center_frames = 0
 
     try:
-
-        frame_width = int(
-            video.get(cv2.CAP_PROP_FRAME_WIDTH)
-        )
-
-        frame_height = int(
-            video.get(cv2.CAP_PROP_FRAME_HEIGHT)
-        )
-
-        original_fps = video.get(
-            cv2.CAP_PROP_FPS
-        )
-
-        total_frames = int(
-            video.get(cv2.CAP_PROP_FRAME_COUNT)
-        )
+        frame_width = int(video.get(cv2.CAP_PROP_FRAME_WIDTH))
+        frame_height = int(video.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        original_fps = float(video.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
 
         if frame_width <= 0 or frame_height <= 0:
-            raise RuntimeError(
-                "Invalid input video dimensions."
-            )
-
+            raise RuntimeError("Invalid input video dimensions.")
         if original_fps <= 0:
-            original_fps = 30
+            original_fps = float(settings.output_fps)
 
-        print("\nInput video information:")
-        print("Width:", frame_width)
-        print("Height:", frame_height)
-        print("FPS:", original_fps)
-        print("Total frames:", total_frames)
-
-        # --------------------------------------------------
-        # 5. Calculate maximum possible vertical crop
-        # --------------------------------------------------
-
-        # A 9:16 frame has a width-to-height ratio of 9/16
-        aspect_ratio = output_width / output_height
-
-        # Find the largest 9:16 crop that fits in the source
-        max_crop_height = min(
-            frame_height,
-            int(frame_width / aspect_ratio)
-        )
-
-        max_crop_width = int(
-            max_crop_height * aspect_ratio
-        )
-
-        # Avoid extremely tight crops when a person is small
+        aspect_ratio = out_w / out_h
+        max_crop_height = min(frame_height, int(frame_width / aspect_ratio))
+        max_crop_width = int(max_crop_height * aspect_ratio)
         min_crop_height = min(
             max_crop_height,
-            max(240, int(max_crop_height * 0.45))
+            max(240, int(max_crop_height * 0.55)),
         )
 
-        print("\nMaximum crop:")
-        print("Width:", max_crop_width)
-        print("Height:", max_crop_height)
+        print("\nInput video information:")
+        print("Width:", frame_width, "Height:", frame_height, "FPS:", round(original_fps, 2))
+        print("Maximum 9:16 crop:", max_crop_width, "x", max_crop_height)
 
-        # --------------------------------------------------
-        # 6. Prepare H.264 output using FFmpeg
-        # --------------------------------------------------
-        ffmpeg_process = None
         ffmpeg_command = [
-    "ffmpeg", "-y",
-
-    # Input 1: Processed video frames from Python
-    "-f", "rawvideo",
-    "-vcodec", "rawvideo",
-    "-pix_fmt", "bgr24",
-    "-s", f"{output_width}x{output_height}",
-    "-r", str(original_fps),
-    "-i", "-",
-
-    # Input 2: Original video (we need its audio)
-    "-i", str(input_path),
-
-    # Select video from input 1 and audio from input 2
-    "-map", "0:v:0",
-    "-map", "1:a?",
-
-    # Video encoding
-    "-c:v", "libx264",
-    "-preset", "fast",
-    "-crf", "23",
-    "-pix_fmt", "yuv420p",
-
-    # Audio encoding
-    "-c:a", "aac",
-    "-b:a", "192k",
-
-    "-shortest",
-    "-movflags", "+faststart",
-
-    str(output_path)
-]
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-pix_fmt",
+            "bgr24",
+            "-s",
+            f"{out_w}x{out_h}",
+            "-r",
+            f"{original_fps:.6f}",
+            "-i",
+            "-",
+            "-i",
+            str(src),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            preset,
+            "-crf",
+            str(settings.video_crf),
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(dst),
+        ]
 
         ffmpeg_process = subprocess.Popen(
             ffmpeg_command,
             stdin=subprocess.PIPE,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL
+            stderr=stderr_file,
         )
 
-        print("\nFFmpeg H.264 encoder started...")
-
-        # --------------------------------------------------
-        # 7. Tracking information
-        # --------------------------------------------------
-
-        # Statistics for each YOLO tracking ID
-        frame_number = 0
-        
-        track_stats = {}
-
-        selected_track_id = None
-
-        # Number of frames the selected person has been missing
         selected_missing_frames = 0
-
-        # Allow a short disappearance before switching people
         MAX_MISSING_FRAMES = 15
-
-        # Initial camera position
-        smoothed_center_x = frame_width / 2
-        smoothed_center_y = frame_height / 2
-
-        # Initial camera crop size
-        smoothed_crop_height = max_crop_height
-
-        # Used to measure how consistently a person appears
         PERSISTENCE_FRAMES = 60
 
-       
+        smoothed_center_x = frame_width / 2.0
+        smoothed_center_y = frame_height / 2.0
+        smoothed_crop_height = float(max_crop_height)
+        cached_face_rel: tuple[float, float, float, float] | None = None
+        cached_face_track_id: int | None = None
 
-        print("\nStarting adaptive person tracking...")
+        # Reset tracker state per video so previous video IDs do not leak
+        if hasattr(model, "predictor") and model.predictor is not None:
+            model.predictor = None
 
-        # --------------------------------------------------
-        # 8. Process every frame
-        # --------------------------------------------------
+        print("\nStarting adaptive face + person tracking...", flush=True)
 
         while True:
-
             success, frame = video.read()
-
             if not success:
                 break
 
             frame_number += 1
 
-            # Detect and track people
             results = model.track(
                 source=frame,
                 persist=True,
                 classes=[0],
-                conf=confidence,
+                conf=conf,
                 tracker="bytetrack.yaml",
                 device=device,
-                verbose=False
+                verbose=False,
             )
-
             result = results[0]
 
-            people = []
-
-            # --------------------------------------------------
-            # 9. Collect person detections
-            # --------------------------------------------------
-
-            if (
-                result.boxes is not None
-                and result.boxes.id is not None
-            ):
-
-                for box in result.boxes:
-
-                    track_id = int(
-                        box.id[0].item()
-                    )
-
-                    x1, y1, x2, y2 = map(
-                        int,
-                        box.xyxy[0].tolist()
-                    )
-
-                    # Keep coordinates inside the source frame
+            people: list[dict[str, Any]] = []
+            if result.boxes is not None:
+                has_ids = result.boxes.id is not None
+                for idx, box in enumerate(result.boxes):
+                    track_id = int(box.id[0].item()) if has_ids else -(idx + 1)
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
                     x1 = max(0, min(x1, frame_width))
                     y1 = max(0, min(y1, frame_height))
                     x2 = max(0, min(x2, frame_width))
@@ -285,101 +231,49 @@ def smart_crop_video(
 
                     box_width = x2 - x1
                     box_height = y2 - y1
-
                     if box_width <= 0 or box_height <= 0:
                         continue
 
-                    # Calculate the person's bounding-box area
                     area = box_width * box_height
+                    detection_conf = float(box.conf[0].item())
 
-                    # Detection confidence
-                    detection_confidence = float(
-                        box.conf[0].item()
-                    )
+                    person_region = frame[y1:y2, x1:x2]
+                    gray_region = cv2.cvtColor(person_region, cv2.COLOR_BGR2GRAY)
+                    sharpness = float(cv2.Laplacian(gray_region, cv2.CV_64F).var())
 
-                    # Measure sharpness of the detected person
-                    person_region = frame[
-                        y1:y2,
-                        x1:x2
-                    ]
-
-                    gray_region = cv2.cvtColor(
-                        person_region,
-                        cv2.COLOR_BGR2GRAY
-                    )
-
-                    sharpness = cv2.Laplacian(
-                        gray_region,
-                        cv2.CV_64F
-                    ).var()
-
-                    # Centre of the detected person
-                    center_x = (x1 + x2) / 2
-                    center_y = (y1 + y2) / 2
-
-                    # Create statistics for new tracking IDs
                     if track_id not in track_stats:
-
-                        track_stats[track_id] = {
-                            "frames_seen": 0
-                        }
-
+                        track_stats[track_id] = {"frames_seen": 0}
                     track_stats[track_id]["frames_seen"] += 1
 
-                    people.append({
-                        "track_id": track_id,
-                        "box": (x1, y1, x2, y2),
-                        "area": area,
-                        "width": box_width,
-                        "height": box_height,
-                        "sharpness": sharpness,
-                        "confidence": detection_confidence,
-                        "center_x": center_x,
-                        "center_y": center_y
-                    })
+                    people.append(
+                        {
+                            "track_id": track_id,
+                            "box": (x1, y1, x2, y2),
+                            "area": area,
+                            "width": box_width,
+                            "height": box_height,
+                            "sharpness": sharpness,
+                            "confidence": detection_conf,
+                            "face": None,
+                            "center_x": (x1 + x2) / 2.0,
+                            "center_y": y1 + 0.38 * box_height,
+                        }
+                    )
 
-            # --------------------------------------------------
-            # 10. Select the most prominent person
-            # --------------------------------------------------
+            selected_person: dict[str, Any] | None = None
 
             if people:
-
-                max_area = max(
-                    person["area"] for person in people
-                )
-
-                max_sharpness = max(
-                    person["sharpness"] for person in people
-                )
+                max_area = max(p["area"] for p in people)
+                max_sharpness = max(p["sharpness"] for p in people)
 
                 for person in people:
-
-                    stats = track_stats[
-                        person["track_id"]
-                    ]
-
-                    # Normalize person size
-                    area_score = (
-                        person["area"] / max_area
+                    stats = track_stats[person["track_id"]]
+                    area_score = person["area"] / max_area
+                    sharpness_score = (
+                        person["sharpness"] / max_sharpness if max_sharpness > 0 else 0.0
                     )
+                    persistence_score = min(stats["frames_seen"] / PERSISTENCE_FRAMES, 1.0)
 
-                    # Normalize sharpness
-                    if max_sharpness > 0:
-
-                        sharpness_score = (
-                            person["sharpness"] / max_sharpness
-                        )
-
-                    else:
-                        sharpness_score = 0
-
-                    # Reward people who remain visible consistently
-                    persistence_score = min(
-                        stats["frames_seen"] / PERSISTENCE_FRAMES,
-                        1.0
-                    )
-
-                    # Combine the selection measurements
                     person["score"] = (
                         0.40 * area_score
                         + 0.25 * sharpness_score
@@ -387,278 +281,216 @@ def smart_crop_video(
                         + 0.20 * persistence_score
                     )
 
-                # Find the highest-scoring person
-                best_person = max(
-                    people,
-                    key=lambda person: person["score"]
-                )
-
-                # Check whether the current person is still visible
+                best_person = max(people, key=lambda p: p["score"])
                 current_person = next(
-                    (
-                        person for person in people
-                        if person["track_id"] == selected_track_id
-                    ),
-                    None
+                    (p for p in people if p["track_id"] == selected_track_id),
+                    None,
                 )
 
-                # Select the first detected person
                 if selected_track_id is None:
-
                     selected_person = best_person
-
-                    selected_track_id = (
-                        selected_person["track_id"]
-                    )
-
+                    selected_track_id = selected_person["track_id"]
                     selected_missing_frames = 0
-
-                # Keep following the current person
                 elif current_person is not None:
-
                     selected_missing_frames = 0
-
-                    # Switch only when another person scores higher
                     if (
                         best_person["track_id"] != selected_track_id
-                        and best_person["score"]
-                        > current_person["score"] * switch_threshold
+                        and best_person["score"] > current_person["score"] * switch_ratio
                     ):
-
                         selected_person = best_person
-
-                        selected_track_id = (
-                            selected_person["track_id"]
-                        )
-
+                        selected_track_id = selected_person["track_id"]
                     else:
-
                         selected_person = current_person
-
-                # Current person temporarily disappeared
                 else:
-
                     selected_missing_frames += 1
-
-                    if (
-                        selected_missing_frames
-                        >= MAX_MISSING_FRAMES
-                    ):
-
+                    if selected_missing_frames >= MAX_MISSING_FRAMES:
                         selected_person = best_person
-
-                        selected_track_id = (
-                            selected_person["track_id"]
-                        )
-
+                        selected_track_id = selected_person["track_id"]
                         selected_missing_frames = 0
 
-                    else:
-
-                        selected_person = None
-
-                # --------------------------------------------------
-                # 11. Calculate adaptive camera framing
-                # --------------------------------------------------
-
                 if selected_person is not None:
+                    x1, y1, x2, y2 = selected_person["box"]
+                    person_w = x2 - x1
+                    person_h = y2 - y1
 
-                    x1, y1, x2, y2 = (
-                        selected_person["box"]
-                    )
-
-                    person_width = x2 - x1
-                    person_height = y2 - y1
-
-                    target_center_x = (
-                        selected_person["center_x"]
-                    )
-
-                    target_center_y = (
-                        selected_person["center_y"]
-                    )
-
-                    # Add breathing room around the person.
-                    #
-                    # The crop must be tall enough to contain
-                    # the person's height AND width.
-                    required_crop_height = max(
-                        person_height * padding,
-                        (person_width / aspect_ratio) * padding
-                    )
-
-                    # Keep the crop within allowed dimensions
-                    target_crop_height = max(
-                        min_crop_height,
-                        min(
-                            required_crop_height,
-                            max_crop_height
+                    # Run face detection only on the selected person periodically
+                    if (
+                        cached_face_track_id != selected_person["track_id"]
+                        or frame_number % max(1, face_check_interval) == 1
+                    ):
+                        head_y2 = y1 + max(1, int(person_h * 0.65))
+                        faces_in_person = detect_faces_in_region(
+                            frame,
+                            (x1, y1, x2, head_y2),
+                            min_size=(24, 24),
                         )
+                        primary_face = _pick_primary_face(faces_in_person)
+                        cached_face_track_id = selected_person["track_id"]
+                        if primary_face is not None and person_w > 0 and person_h > 0:
+                            fx, fy, fw, fh = primary_face
+                            cached_face_rel = (
+                                (fx - x1) / person_w,
+                                (fy - y1) / person_h,
+                                fw / person_w,
+                                fh / person_h,
+                            )
+                        else:
+                            cached_face_rel = None
+                    elif cached_face_rel is not None:
+                        rx, ry, rw, rh = cached_face_rel
+                        primary_face = (
+                            int(x1 + rx * person_w),
+                            int(y1 + ry * person_h),
+                            max(1, int(rw * person_w)),
+                            max(1, int(rh * person_h)),
+                        )
+                    else:
+                        primary_face = None
+
+                    selected_person["face"] = primary_face
+
+                    if primary_face is not None:
+                        fx, fy, fw, fh = primary_face
+                        faces_detected_frames += 1
+                        target_center_x = fx + fw / 2.0
+                        # Keep face comfortably in the upper-middle third of the vertical frame
+                        target_center_y = fy + fh * 0.9
+                    else:
+                        target_center_x = selected_person["center_x"]
+                        target_center_y = selected_person["center_y"]
+
+                    required_crop_height = max(
+                        person_h * pad,
+                        (person_w / aspect_ratio) * pad,
                     )
-
+                    target_crop_height = max(
+                        float(min_crop_height),
+                        min(float(required_crop_height), float(max_crop_height)),
+                    )
                 else:
-
-                    # Keep the previous camera framing briefly
                     target_center_x = smoothed_center_x
                     target_center_y = smoothed_center_y
                     target_crop_height = smoothed_crop_height
-
             else:
+                # Secondary fallback: detect faces directly when YOLO sees no full person
+                full_frame_faces = detect_faces(frame, min_size=(36, 36))
+                primary_face = _pick_primary_face(full_frame_faces)
 
-                # No people detected: preserve previous framing
-                target_center_x = smoothed_center_x
-                target_center_y = smoothed_center_y
-                target_crop_height = smoothed_crop_height
+                if primary_face is not None:
+                    fx, fy, fw, fh = primary_face
+                    faces_detected_frames += 1
+                    target_center_x = fx + fw / 2.0
+                    target_center_y = fy + fh * 0.85
+                    target_crop_height = float(max_crop_height)
+                else:
+                    fallback_center_frames += 1
+                    # Smoothly drift toward center if subject has been absent for > MAX_MISSING_FRAMES
+                    if selected_track_id is not None:
+                        selected_missing_frames += 1
+                        if selected_missing_frames >= MAX_MISSING_FRAMES:
+                            selected_track_id = None
+                            selected_missing_frames = 0
+                    if selected_track_id is None:
+                        target_center_x = frame_width / 2.0
+                        target_center_y = frame_height / 2.0
+                        target_crop_height = float(max_crop_height)
+                    else:
+                        target_center_x = smoothed_center_x
+                        target_center_y = smoothed_center_y
+                        target_crop_height = smoothed_crop_height
 
-                if selected_track_id is not None:
-                    selected_missing_frames += 1
+            smoothed_center_x = smooth * target_center_x + (1.0 - smooth) * smoothed_center_x
+            smoothed_center_y = smooth * target_center_y + (1.0 - smooth) * smoothed_center_y
+            smoothed_crop_height = smooth * target_crop_height + (1.0 - smooth) * smoothed_crop_height
 
-                    if (
-                        selected_missing_frames
-                        >= MAX_MISSING_FRAMES
-                    ):
-                        selected_track_id = None
-                        selected_missing_frames = 0
+            crop_height = int(round(smoothed_crop_height)) & ~1
+            crop_width = int(round(crop_height * aspect_ratio)) & ~1
 
-            # --------------------------------------------------
-            # 12. Smooth camera movement and zoom
-            # --------------------------------------------------
+            crop_height = max(2, min(crop_height, frame_height))
+            crop_width = max(2, min(crop_width, frame_width))
 
-            smoothed_center_x = (
-                smoothing_factor * target_center_x
-                + (1 - smoothing_factor) * smoothed_center_x
-            )
+            crop_x = int(round(smoothed_center_x - crop_width / 2.0))
+            crop_y = int(round(smoothed_center_y - crop_height / 2.0))
 
-            smoothed_center_y = (
-                smoothing_factor * target_center_y
-                + (1 - smoothing_factor) * smoothed_center_y
-            )
+            crop_x = max(0, min(crop_x, frame_width - crop_width))
+            crop_y = max(0, min(crop_y, frame_height - crop_height))
 
-            smoothed_crop_height = (
-                smoothing_factor * target_crop_height
-                + (1 - smoothing_factor) * smoothed_crop_height
-            )
+            # Ensure a detected face or top of head is never clipped at the top edge
+            if selected_person is not None and selected_person["face"] is not None:
+                _, fy, _, fh = selected_person["face"]
+                head_margin = max(12, int(fh * 0.35))
+                if fy - head_margin < crop_y:
+                    crop_y = max(0, fy - head_margin)
 
-            # Calculate current crop dimensions
-            crop_height = int(
-                smoothed_crop_height
-            )
-
-            crop_width = int(
-                crop_height * aspect_ratio
-            )
-
-            # Safety: never exceed the source dimensions
-            crop_height = min(
-                crop_height,
-                frame_height
-            )
-
-            crop_width = min(
-                crop_width,
-                frame_width
-            )
-
-            # --------------------------------------------------
-            # 13. Keep crop inside the original video
-            # --------------------------------------------------
-
-            crop_x = int(
-                smoothed_center_x - crop_width / 2
-            )
-
-            crop_y = int(
-                smoothed_center_y - crop_height / 2
-            )
-
-            crop_x = max(
-                0,
-                min(crop_x, frame_width - crop_width)
-            )
-
-            crop_y = max(
-                0,
-                min(crop_y, frame_height - crop_height)
-            )
-
-            # Extract the selected camera view
             cropped_frame = frame[
-                crop_y:crop_y + crop_height,
-                crop_x:crop_x + crop_width
+                crop_y : crop_y + crop_height,
+                crop_x : crop_x + crop_width,
             ]
-
-            # Resize the camera view to final dimensions
             vertical_frame = cv2.resize(
                 cropped_frame,
-                (output_width, output_height),
-                interpolation=cv2.INTER_LINEAR
+                (out_w, out_h),
+                interpolation=cv2.INTER_LINEAR,
             )
 
-            # IMPORTANT:
-            # We write the original cropped footage.
-            # We do NOT draw YOLO boxes or tracking lines.
-            # Send the cropped frame to FFmpeg as raw bytes
-            ffmpeg_process.stdin.write(vertical_frame.tobytes())
+            try:
+                assert ffmpeg_process.stdin is not None
+                ffmpeg_process.stdin.write(vertical_frame.tobytes())
+            except BrokenPipeError as error:
+                raise RuntimeError("FFmpeg encoder terminated unexpectedly while piping frames.") from error
 
-            # --------------------------------------------------
-            # 14. Display processing progress
-            # --------------------------------------------------
-
-            if (
-                progress_interval > 0
-                and frame_number % progress_interval == 0
-            ):
-
+            if progress_interval > 0 and frame_number % progress_interval == 0:
                 print(
-                    f"Processed {frame_number}/{total_frames} frames"
+                    f"Processed {frame_number}/{total_frames} frames | "
+                    f"Track: {selected_track_id} | Crop: {crop_width}x{crop_height}",
+                    flush=True,
                 )
 
-                print(
-                    "Selected person ID:",
-                    selected_track_id
-                )
-
-                print(
-                    "Crop size:",
-                    crop_width,
-                    "x",
-                    crop_height
-                )
     finally:
-
-        # Release the input video
         video.release()
-
-        # Finish FFmpeg encoding
         if ffmpeg_process is not None:
-
             if ffmpeg_process.stdin:
-                ffmpeg_process.stdin.close()
+                try:
+                    ffmpeg_process.stdin.close()
+                except OSError:
+                    pass
+            return_code = ffmpeg_process.wait()
+        else:
+            return_code = 0
 
-            ffmpeg_process.wait()
+        stderr_file.close()
+        ffmpeg_errors = ""
+        if stderr_log_path.exists():
+            ffmpeg_errors = stderr_log_path.read_text(encoding="utf-8", errors="replace").strip()
+            stderr_log_path.unlink(missing_ok=True)
 
-    # --------------------------------------------------
-    # 15. Validate the output
-    # --------------------------------------------------
+        if unload_after:
+            unload_yolo_model()
+
+    if return_code != 0:
+        raise RuntimeError(
+            f"FFmpeg smart-crop encoding failed (exit {return_code}): {ffmpeg_errors[-1500:]}"
+        )
 
     if frame_number == 0:
         raise RuntimeError("No video frames were processed.")
 
-    if not output_path.is_file() or output_path.stat().st_size == 0:
+    if not dst.is_file() or dst.stat().st_size == 0:
         raise RuntimeError("Output video was not created correctly.")
 
     print("\nAdaptive smart cropping completed!")
 
     return {
         "status": "success",
-        "input_path": str(input_path),
-        "output_path": str(output_path),
+        "input_path": str(src),
+        "output_path": str(dst),
         "original_fps": round(original_fps, 2),
         "output_fps": round(original_fps, 2),
         "frames_processed": frame_number,
         "unique_tracking_ids": len(track_stats),
         "last_selected_track_id": selected_track_id,
-        "resolution": f"{output_width}x{output_height}",
+        "faces_detected_frames": faces_detected_frames,
+        "fallback_center_frames": fallback_center_frames,
+        "resolution": f"{out_w}x{out_h}",
         "overlays_added": False,
-        "message": "Adaptive vertical video created successfully!"
+        "message": "Adaptive vertical video created successfully!",
     }

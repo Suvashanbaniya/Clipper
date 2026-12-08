@@ -1,87 +1,65 @@
+"""YouTube Data API v3 metadata client."""
 
 import os
-from pathlib import Path
+import re
+from typing import Any
 
 import requests
-from dotenv import load_dotenv
+
+from config.settings import get_settings
 
 
-# Find the project root and load its .env file.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(PROJECT_ROOT / ".env")
+def get_video_metadata(video_id: str, *, api_key: str | None = None) -> dict[str, Any]:
+    """Retrieve public snippet and duration metadata for a YouTube video ID."""
+    settings = get_settings()
+    resolved_key = (api_key or os.getenv("YOUTUBE_API_KEY") or settings.youtube_api_key or "").strip()
 
-
-def get_video_metadata(video_id):
-
-    # Read the API key securely from the environment.
-    api_key = os.getenv("YOUTUBE_API_KEY")
-
-    if not api_key:
+    if not resolved_key:
         raise ValueError("YouTube API key was not found in .env.")
 
-    # YouTube Data API endpoint.
     url = "https://www.googleapis.com/youtube/v3/videos"
-
-    # Parameters sent to YouTube.
     params = {
         "part": "snippet,contentDetails",
         "id": video_id,
-        "key": api_key
+        "key": resolved_key,
     }
 
     try:
-        response = requests.get(
-            url,
-            params=params,
-            timeout=15
-        )
-
+        response = requests.get(url, params=params, timeout=15)
         response.raise_for_status()
         data = response.json()
-
-        # Check whether YouTube returned a matching video.
-        items = data.get("items", [])
-
-        if not items:
-            raise ValueError(
-                "Video not found or unavailable through the API."
-            )
-
-        video = items[0]
-        snippet = video["snippet"]
-        details = video["contentDetails"]
-
-        # Return only the information our project needs.
-        return {
-            "video_id": video_id,
-            "title": snippet["title"],
-            "channel": snippet["channelTitle"],
-            "description": snippet["description"],
-            "duration": details["duration"],
-            "thumbnail": snippet.get("thumbnails", {})
-        }
-
     except requests.RequestException as error:
-        raise RuntimeError(
-            f"YouTube API request failed: {error}"
-        ) from error
+        raise RuntimeError(f"YouTube API request failed: {error}") from error
+
+    items = data.get("items", [])
+    if not items:
+        raise ValueError("Video not found or unavailable through the API.")
+
+    video = items[0]
+    snippet = video["snippet"]
+    details = video["contentDetails"]
+
+    return {
+        "video_id": video_id,
+        "title": snippet["title"],
+        "channel": snippet["channelTitle"],
+        "description": snippet.get("description", ""),
+        "duration": details["duration"],
+        "thumbnail": snippet.get("thumbnails", {}),
+    }
 
 
-
-def duration_to_seconds(duration):
-    """Convert YouTube ISO 8601 duration into seconds."""
-    import re
+def duration_to_seconds(duration: str) -> int:
+    """Convert a YouTube ISO 8601 duration string (e.g., PT1H2M30S or P0D) into seconds."""
+    if duration == "P0D":
+        return 0
 
     match = re.fullmatch(
-        r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?",
-        duration
+        r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?",
+        duration,
     )
-
-    if not match:
+    if not match or duration in {"P", "PT"}:
         raise ValueError("Invalid YouTube duration format.")
 
-    hours, minutes, seconds = (
-        int(value or 0) for value in match.groups()
-    )
-
-    return hours * 3600 + minutes * 60 + seconds
+    days, hours, minutes, seconds = (int(value or 0) for value in match.groups())
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds

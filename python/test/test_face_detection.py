@@ -30,9 +30,7 @@ video = cv2.VideoCapture(str(video_path))
 
 # Check whether the video opened
 if not video.isOpened():
-
-    print("Error: Could not open the video.")
-    exit()
+    raise RuntimeError(f"Error: Could not open the video: {video_path}")
 
 
 # --------------------------------

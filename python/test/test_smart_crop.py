@@ -1,4 +1,5 @@
 
+import os
 import cv2
 import torch
 from pathlib import Path
@@ -312,12 +313,16 @@ if people:
 
 
 # --------------------------------
-# Display the detection result
+# Display or save the detection result
 # --------------------------------
 
-cv2.imshow("YOLO Person Detection", frame)
+output_preview = PROJECT_ROOT / "temp" / "smart_crop_frame_preview.jpg"
+output_preview.parent.mkdir(parents=True, exist_ok=True)
+cv2.imwrite(str(output_preview), frame)
+print("\nSaved preview image:", output_preview)
 
-print("\nPress any key to close the image.")
-
-cv2.waitKey(0)
-cv2.destroyAllWindows()
+if os.environ.get("HEADLESS_TEST", "1") != "1":
+    cv2.imshow("YOLO Person Detection", frame)
+    print("\nPress any key to close the image.")
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()
