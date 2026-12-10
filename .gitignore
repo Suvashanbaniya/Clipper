@@ -11,6 +11,9 @@ temp/
 # Generated video clips
 output/
 
+# YouTube-generated clips
+yt-clips/
+
 # Environment variables
 .env
 
